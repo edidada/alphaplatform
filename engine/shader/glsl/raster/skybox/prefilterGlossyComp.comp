@@ -1,0 +1,56 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+
+#include "function.glsl"
+
+layout(set = 0, binding = 0) uniform samplerCube u_environment;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly imageCube g_prefiltered_env;
+layout(push_constant) uniform PrefilterGlossyPushConstant {
+    uvec2 size;
+    float roughness;
+};
+
+vec3 FilterEnvMap(vec3 R, float roughness) {
+    vec3  N            = R;
+    vec3  V            = R;
+    vec3  color        = vec3(0.0);
+    float total_weight = 0.0;
+    float env_map_dim  = float(textureSize(u_environment, 0).s);
+
+    for (uint i = 0u; i < NUM_SAMPLES; i++) {
+        vec2  Xi    = hammersley2d(i, NUM_SAMPLES);
+        vec3  H     = importanceSample_GGX(Xi, roughness, N);
+        vec3  L     = 2.0 * dot(V, H) * H - V;
+        float dotNL = max(dot(N, L), 0.0);
+        if (dotNL > 0.0) {
+            // Filtering based on https://placeholderart.wordpress.com/2015/07/28/implementation-notes-runtime-environment-map-filtering-for-image-based-lighting/
+
+            float dotNH = max(dot(N, H), 0.0);
+            float dotVH = max(dot(V, H), 0.0);
+
+            // Probability Distribution Function
+            float pdf = D_GGX(dotNH, roughness) * dotNH / (4.0 * dotVH) + 0.0001;
+            // Slid angle of current smple
+            float omega_s = 1.0 / (float(NUM_SAMPLES) * pdf + 0.0001);
+            // Solid angle of 1 pixel across all cube faces
+            float omega_p = 4.0 * M_PIf / (6.0 * env_map_dim * env_map_dim);
+            // Biased (+1.0) mip level for better result
+            float mip_level = roughness == 0.0 ? 0.0 : 0.5 * log2(omega_s / omega_p);
+            color += textureLod(u_environment, L, mip_level).rgb * dotNL;
+            total_weight += dotNL;
+        }
+    }
+    return color / total_weight;
+}
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+void main() {
+    uvec3 store_pos = gl_GlobalInvocationID.xyz;
+    if (store_pos.x >= size.x || store_pos.y >= size.y || store_pos.z >= 6)
+        return;
+
+    vec3 N = normalize(CubeCoordToWorld(ivec3(store_pos), vec2(size)));
+
+    // store_pos.y = size.y - store_pos.y - 1u;
+    imageStore(g_prefiltered_env, ivec3(store_pos), vec4(FilterEnvMap(N, roughness), 1.0));
+}

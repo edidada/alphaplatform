@@ -1,0 +1,40 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+const int blockSizeX = 64;
+const int blockSizeY = 8;
+layout(local_size_x = blockSizeX, local_size_y = blockSizeY) in;
+
+#include "include/global.glsl"
+#include "include/light.glsl"
+
+layout(set = 0, binding = 0, scalar) readonly buffer LightInfoBuffer { LightInfo light_info_list[]; };
+layout(set = 0, binding = 1) buffer PresampledLightBuffer { uint presampled_light_info_index[]; };
+// layout(set = 0, binding = 1) buffer PresampledLightBuffer { vec4 packed_light_sample[]; };
+
+layout(push_constant) uniform PushConstant {
+    uint light_primitive_cnt;
+    uint frame_cnt;
+};
+
+// pre-generated ${sets_num} sets of light samples
+// with ${samples_num_per_set} samples per set
+void main() {
+    if (gl_GlobalInvocationID.x >= s_presampled_light_samples_num_per_set ||
+        gl_GlobalInvocationID.y >= s_presampled_light_sets_num) return;
+
+    uint index = gl_GlobalInvocationID.y * s_presampled_light_samples_num_per_set + gl_GlobalInvocationID.x;
+    uint seed  = tea(index, frame_cnt);
+
+    uint light_prim_id                 = UniformSampleArray(rnd(seed), light_primitive_cnt);
+    presampled_light_info_index[index] = light_prim_id;
+
+    // LightInfo light_info = light_info_list[light_prim_id];
+
+    // vec4 data1 = vec4(light_info.center, light_info.type_and_normalized_radiance);
+    // vec4 data2 = vec4(light_info.direction1, light_info.direction2, light_info.scalars, light_info.log_radiance);
+
+    // packed_light_sample[index * 2 + 0] = data1;
+    // packed_light_sample[index * 2 + 1] = data2;
+}

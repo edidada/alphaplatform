@@ -1,0 +1,69 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+const int blockSizeX = 256;
+const int blockSizeY = 1;
+layout(local_size_x = blockSizeX, local_size_y = blockSizeY) in;
+
+#include "include/global.glsl"
+#include "include/light.glsl"
+
+struct LightPrepareTask {
+    uint type;
+    uint light_id;
+    uint primitive_id;
+    uint light_info_id;
+};
+layout(set = 0, binding = 0, scalar) readonly buffer InstanceArray { Instance instances[]; };
+layout(set = 0, binding = 1, scalar) readonly buffer LightGroup { Light lights_list[]; };
+layout(set = 0, binding = 2, scalar) buffer LightInfoBuffer { LightInfo light_info_list[]; };
+layout(set = 0, binding = 3, scalar) readonly buffer LightPrepareTaskBuffer { LightPrepareTask tasks[]; };
+
+layout(push_constant) uniform PushConstant {
+    uint task_cnt;
+};
+
+void main() {
+    if (gl_GlobalInvocationID.x >= task_cnt) return;
+
+    LightPrepareTask task = tasks[gl_GlobalInvocationID.x];
+
+    // switch (task.type) {
+    //     case ETriangle:
+    {
+        uint            instance_id   = lights_list[task.light_id].instance_id;
+        Instance        instance      = instances[instance_id];
+        Vertices        vertices      = Vertices(instance.vertex_address);
+        Indices         indices       = Indices(instance.index_address);
+        InstanceUniform material_info = InstanceUniforms(instance.material_address).m;
+
+        ivec3 tri_index = indices.i[task.primitive_id];
+
+        Vertex v0 = vertices.v[tri_index.x];
+        Vertex v1 = vertices.v[tri_index.y];
+        Vertex v2 = vertices.v[tri_index.z];
+
+        vec3 p0 = vec3(instance.to_world * vec4(v0.pos, 1.f));
+        vec3 p1 = vec3(instance.to_world * vec4(v1.pos, 1.f));
+        vec3 p2 = vec3(instance.to_world * vec4(v2.pos, 1.f));
+
+        vec3 radiance = material_info.emissive.xyz;
+
+        vec3 base  = p0;
+        vec3 edge1 = p1 - p0;
+        vec3 edge2 = p2 - p0;
+
+        LightInfo light_info = GetEmptyLightInfo();
+        PackLightColor(radiance, light_info);
+        light_info.center     = base + (edge1 + edge2) / 3.0;
+        light_info.direction1 = ndirToOctUnorm32(normalize(edge1));
+        light_info.direction2 = ndirToOctUnorm32(normalize(edge2));
+        light_info.scalars    = Pack_R16G16_UFLOAT(vec2(length(edge1), length(edge2)));
+        light_info.type_and_normalized_radiance |= ETriangle << s_light_type_shift;
+
+        light_info_list[task.light_info_id] = light_info;
+    }
+    //     break;
+    // }
+}

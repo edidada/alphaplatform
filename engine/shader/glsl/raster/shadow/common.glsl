@@ -1,0 +1,4 @@
+#ifndef RASTER_SHADOW_COMMON
+#define RASTER_SHADOW_COMMON
+
+#endif

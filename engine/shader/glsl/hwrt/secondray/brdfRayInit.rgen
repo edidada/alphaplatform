@@ -1,0 +1,80 @@
+#version 460
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+
+// layout(set = 1, binding = 0, scalar) buffer ReservoirBuffer { DIReservoir reservoir_buffer[]; };
+layout(set = 1, binding = 0, scalar) readonly buffer LightInfoBuffer { LightInfo light_info_list[]; };
+layout(set = 1, binding = 1, scalar) writeonly buffer NextHitSurfaceVBuffer { NextHitSurfaceVBufferData next_hit_vbuffer[]; };
+layout(set = 1, binding = 2, rgba32f) uniform image2D diffuse_color_buffer;
+layout(set = 1, binding = 3, rgba32f) uniform image2D specular_color_buffer;
+
+layout(location = 0) rayPayloadEXT Payload prd;
+
+void main() {
+    uvec2 pixel_id = uvec2(gl_LaunchIDEXT.xy);
+    vec2  uv       = (vec2(pixel_id) + GetSubpixelJitter(pixel_id)) /
+              vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+    Surface surface;
+    if (!GetVBufferSurface(uv, g_const.camera_pos, surface)) {
+        return;
+    }
+
+    uint seed = tea(pixel_id.y * g_const.screen_size_x + pixel_id.x, g_const.frame_cnt + 13 * 4);
+
+    vec3 tangent, bitangent;
+    BuildONB(surface.normal, tangent, bitangent);
+
+    vec3  wo       = normalize(g_const.camera_pos - surface.world_pos);
+    vec3  local_wo = ToLocal(wo, surface.normal, tangent, bitangent);
+    vec3  local_wi;
+    vec3  bsdf;
+    float bsdf_sample_pdf;
+    uint  bsdf_lobe_type =
+        SampleSurfaceBsdf(surface, local_wo, seed, local_wi, bsdf, bsdf_sample_pdf, false);
+
+    vec3 wi = ToWorld(local_wi, surface.normal);
+
+    prd.miss = false;
+
+    traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF,
+                0, 0, 0,
+                surface.world_pos, 0.0001f, wi,
+                1e16, 0);
+
+    if (!prd.miss) {
+        vec3 throughput = bsdf * abs(local_wi.z) / bsdf_sample_pdf;
+
+        bool enable_next_hit = true;
+
+        if (((bsdf_lobe_type & ELobeTypeDelta) != 0) && prd.hit_surface.light_info_index != -1) {
+            vec3 radiance = throughput * prd.hit_surface.emissive;
+            vec3 specular = radiance + imageLoad(specular_color_buffer, ivec2(pixel_id)).xyz;
+            imageStore(specular_color_buffer, ivec2(pixel_id), vec4(specular, 1.f));
+
+            enable_next_hit = false;
+        }
+
+        if (enable_next_hit) {
+            NextHitSurfaceVBufferData data;
+            data.instance_id          = prd.instance_id;
+            data.primitive_id         = prd.primitive_id;
+            data.bary                 = prd.bary;
+            data.throughput           = throughput;
+            data.packed_primary_pixel = (pixel_id.x & 0xffffu) | (pixel_id.y << 16);
+
+            uint index              = atomicAdd(g_param.second_ray_hit_cnt.x, 1);
+            next_hit_vbuffer[index] = data;
+        }
+    }
+
+    if (pixel_id.x == 0 && pixel_id.y == 0) {
+        g_param.second_ray_hit_cnt.yzw = uvec3(1);
+    }
+
+    // imageStore(debug_image, ivec2(pixel_id), debug_color);
+}

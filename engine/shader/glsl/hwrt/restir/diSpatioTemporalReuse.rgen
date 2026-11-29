@@ -1,0 +1,134 @@
+#version 460
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+
+layout(set = 1, binding = 0, scalar) buffer ReservoirBuffer { DIReservoir reservoir_buffer[]; };
+layout(set = 1, binding = 1, scalar) readonly buffer LightInfoBuffer { LightInfo light_info_list[]; };
+
+// layout(location = 0) rayPayloadEXT HitPayload prd;
+layout(location = 1) rayPayloadEXT uint shadow_ray_miss;
+
+layout(push_constant) uniform PushConstant {
+    uint pre_reservoir_offset;
+    uint current_reservoir_offset;
+    uint reservoir_buffer_block_row_pitch;
+};
+
+void main() {
+    uvec2 pixel_id = uvec2(gl_LaunchIDEXT.xy);
+    vec2  uv       = (vec2(pixel_id) + GetSubpixelJitter(pixel_id)) /
+              vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+    uint        reservoir_index = PixelIdToReservoirIndex(pixel_id, current_reservoir_offset, reservoir_buffer_block_row_pitch);
+    DIReservoir reservoir       = reservoir_buffer[reservoir_index];
+
+    Surface surface;
+    if ((g_const.frame_cnt == 0) ||
+        // !GetGBufferSurface(uv, surface)) {
+        !GetVBufferSurface(uv, g_const.camera_pos, surface)) {
+        reservoir_buffer[reservoir_index] = reservoir;
+        return;
+    }
+
+    uint seed = tea(pixel_id.y * g_const.screen_size_x + pixel_id.x, g_const.frame_cnt + 13 * 3);
+
+    DIReservoir state = GetEmptyDIReservoir();
+    DIReservoirCombine(state, reservoir, 0.5f, reservoir.target_pdf);
+
+    vec3 motion = texture(motion_buffer, uv).xyz;
+
+    vec2  reprojected_pixel_pos = vec2(pixel_id) + (motion.xy);
+    ivec2 pre_pixel_id          = ivec2(round(reprojected_pixel_pos));
+
+    float expected_pre_view_depth = surface.view_depth;//+ motion.z;
+
+    Surface     pre_surface        = GetEmptySurface();
+    bool        temporal_has_found = false;
+    const float temporal_radius    = 4;
+    ivec2       temporal_offset    = ivec2(0);
+
+    for (int i = 0; i < 9; i++) {
+        ivec2 offset = (i == 0) ? ivec2(0) :
+                                  ivec2((vec2(rnd(seed), rnd(seed)) - 0.5f) * temporal_radius);
+        ivec2 id     = pre_pixel_id + offset;
+        vec2  t_uv   = (vec2(id) + GetSubpixelJitter(id, g_const.frame_cnt - 1)) /
+                    vec2(g_const.screen_size_x, g_const.screen_size_y);
+        pre_surface = GetPreGBufferSurface(t_uv);
+
+        if (!IsSurfaceValid(pre_surface)) continue;
+
+        if (!IsValidNeighbor(surface.normal, pre_surface.normal,
+                             expected_pre_view_depth, pre_surface.view_depth,
+                             g_const.valid_neighbor_geometry_normal_threshold,
+                             g_const.valid_neighbor_geometry_depth_threshold))
+            continue;
+
+        temporal_offset    = offset;
+        temporal_has_found = true;
+        break;
+    }
+
+    const uint sample_num = 2;//clamp(num, 1, 32);
+
+    uint cached_flag = 0;
+    int  selected    = -1;
+
+    for (int i = 0; i < sample_num; i++) {
+        ivec2 offset = (i == 0 && temporal_has_found) ?
+                           temporal_offset :
+                           ivec2((vec2(rnd(seed), rnd(seed)) - 0.5f) * 32);
+        ivec2 id     = pre_pixel_id + offset;
+
+        if (!(i == 0 && temporal_has_found)) {
+            if (id.x < 0) id.x = -id.x;
+            if (id.y < 0) id.y = -id.y;
+            if (id.x >= g_const.screen_size_x) id.x = int(g_const.screen_size_x) * 2 - id.x - 1;
+            if (id.y >= g_const.screen_size_y) id.y = int(g_const.screen_size_y) * 2 - id.y - 1;
+
+            vec2 t_uv = (vec2(id) + GetSubpixelJitter(id, g_const.frame_cnt - 1)) /
+                        vec2(g_const.screen_size_x, g_const.screen_size_y);
+            pre_surface = GetPreGBufferSurface(t_uv);
+
+            if (!IsSurfaceValid(pre_surface)) continue;
+
+            if (!IsValidNeighbor(surface.normal, pre_surface.normal,
+                                 surface.view_depth, pre_surface.view_depth,
+                                 g_const.valid_neighbor_geometry_normal_threshold,
+                                 g_const.valid_neighbor_geometry_depth_threshold))
+                continue;
+        }
+
+        cached_flag |= (1u << uint(i));
+        uint        neighbor_reservoir_index = PixelIdToReservoirIndex(id, pre_reservoir_offset, reservoir_buffer_block_row_pitch);
+        DIReservoir neighbor_reservoir       = reservoir_buffer[neighbor_reservoir_index];
+
+        neighbor_reservoir.M = min(neighbor_reservoir.M, 20 * reservoir.M);
+        neighbor_reservoir.age += 1;
+
+        LightInfo   candidate_light        = GetEmptyLightInfo();
+        LightSample candidate_light_sample = GetEmptyLightSample();
+
+        float neighbor_weight = 0.f;
+        if (IsDIReservoirValid(neighbor_reservoir)) {
+            candidate_light = light_info_list[LoadDIReservoirLightInfoIndex(neighbor_reservoir)];
+
+            candidate_light_sample =
+                CalculateLightSample(
+                    candidate_light,
+                    LoadDIReservoirLightSampleUV(neighbor_reservoir), surface.world_pos);
+
+            neighbor_weight = GetTargetPdf(surface, candidate_light_sample, g_const.camera_pos);
+        }
+
+        if (DIReservoirCombine(state, neighbor_reservoir, rnd(seed), neighbor_weight)) {
+            selected = i;
+        }
+    }
+
+    FinalizeResampling(state, state.M);
+    reservoir_buffer[reservoir_index] = state;
+}

@@ -1,0 +1,45 @@
+#version 460
+
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+const int blockSizeX = 16;
+const int blockSizeY = 16;
+layout(local_size_x = blockSizeX, local_size_y = blockSizeY) in;
+
+#define GBUFFER_ACCESS_FLAGS GBUFFER_ACCESS_FLAG_READ
+#include "include/global.glsl"
+
+layout(set = 1, binding = 0, rgba32f) uniform image2D diffuse_result_buffer;
+layout(set = 1, binding = 1, rgba32f) uniform image2D specular_result_buffer;
+layout(set = 1, binding = 2, rgba32f) uniform image2D diffuse_accumulated_buffer;
+layout(set = 1, binding = 3, rgba32f) uniform image2D specular_accumulated_buffer;
+
+layout(push_constant) uniform PushConstant {
+    uint accumulated_sample_cnt;
+};
+
+void main() {
+    ivec2 pixel_id = ivec2(gl_GlobalInvocationID.xy);
+
+    vec4 diffuse  = imageLoad(diffuse_result_buffer, pixel_id);
+    vec4 specular = imageLoad(specular_result_buffer, pixel_id);
+
+    vec3 diffuse_last_color  = diffuse.xyz;
+    vec3 specular_last_color = specular.xyz;
+
+    if (accumulated_sample_cnt > 0) {
+        diffuse_last_color  = imageLoad(diffuse_accumulated_buffer, pixel_id).xyz;
+        specular_last_color = imageLoad(specular_accumulated_buffer, pixel_id).xyz;
+    }
+
+    const float t = 1.f / (accumulated_sample_cnt + 1.f);
+    diffuse.xyz   = mix(diffuse_last_color, diffuse.xyz, t);
+    specular.xyz  = mix(specular_last_color, specular.xyz, t);
+
+    imageStore(diffuse_result_buffer, pixel_id, diffuse);
+    imageStore(specular_result_buffer, pixel_id, specular);
+    imageStore(diffuse_accumulated_buffer, pixel_id, vec4(diffuse.xyz, 1.f));
+    imageStore(specular_accumulated_buffer, pixel_id, vec4(specular.xyz, 1.f));
+}

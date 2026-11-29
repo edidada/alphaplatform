@@ -1,0 +1,87 @@
+#version 460
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+
+layout(location = 0) rayPayloadEXT GbufferPayload prd;
+
+void main() {
+    uint seed            = tea(gl_LaunchIDEXT.y * gl_LaunchSizeEXT.x + gl_LaunchIDEXT.x, g_const.frame_cnt);
+    vec2 subpixel_jitter = g_const.sample_cnt < 1 ? vec2(0.5f) : vec2(rnd(seed), rnd(seed));
+    vec2 pixel_center    = vec2(gl_LaunchIDEXT.xy) + subpixel_jitter;
+    vec2 uv              = pixel_center / vec2(gl_LaunchSizeEXT.xy);
+    vec3 origin          = g_const.camera_pos;
+    vec4 clip_pos        = vec4(uv * 2.f - 1.f, 1.f, 1.f);
+    vec4 view_pos        = g_const.camera.clip_to_camera * clip_pos;
+    view_pos /= view_pos.w;
+    vec4 world_pos = g_const.camera.to_world * view_pos;
+    vec3 direction = normalize(world_pos.xyz - origin);
+
+    prd.hit_surface  = GetEmptySurface();
+    prd.bary         = vec2(0.f);
+    prd.instance_id  = 0;
+    prd.primitive_id = 0;
+    prd.miss         = 0;
+
+    traceRayEXT(tlas,                // acceleration structure
+                gl_RayFlagsOpaqueEXT,// rayFlags
+                0xFF,                // cullMask
+                0,                   // sbtRecordOffset
+                0,                   // sbtRecordStride
+                0,                   // missIndex
+                origin.xyz,          // ray origin
+                0.0001f,             // ray min range
+                direction.xyz,       // ray direction
+                1e16,                // ray max range
+                0                    // payload (location = 0)
+    );
+
+    ivec2 write_pixel = ivec2(gl_LaunchIDEXT.xy);
+
+    imageStore(pre_depth_buffer, write_pixel, (g_const.frame_cnt == 0) ? vec4(0) : imageLoad(depth_buffer, write_pixel));
+    imageStore(pre_position_buffer, write_pixel, (g_const.frame_cnt == 0) ? vec4(0) : imageLoad(position_buffer, write_pixel));
+    imageStore(pre_normal_buffer, write_pixel, (g_const.frame_cnt == 0) ? uvec4(0) : imageLoad(normal_buffer, write_pixel));
+
+    vec4  visibility_info = vec4(0);
+    float depth           = s_backgroud_depth;
+    float roughness       = 0.f;
+    vec3  position        = vec3(0);
+    vec3  normal          = vec3(0);
+    vec3  albedo          = vec3(0);
+    vec3  specular        = vec3(0);
+    vec3  emissive        = (g_const.sample_cnt > 0) ? imageLoad(emissive_buffer, write_pixel).xyz : vec3(0);
+    vec4  motion          = vec4(0);
+    vec4  addition_data   = vec4(0);
+
+    if (prd.miss == 0) {
+        position        = prd.hit_surface.world_pos;
+        normal          = prd.hit_surface.normal;
+        emissive        = emissive + prd.hit_surface.emissive;
+        visibility_info = vec4(float(prd.instance_id + 1), prd.primitive_id, prd.bary);
+
+        vec4 pos_camera_space = g_const.camera.view * vec4(prd.hit_surface.world_pos, 1.f);
+        vec4 clip_pos         = g_const.camera.proj * pos_camera_space;
+        depth                 = clip_pos.w;
+        vec2 ndc_pos          = clip_pos.xy / clip_pos.w;
+        vec2 pixel_id         = (ndc_pos * 0.5f + 0.5f) * vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+        vec4  pre_pos_camera_space = g_const.pre_camera.view * vec4(prd.hit_surface.world_pos, 1.f);
+        vec4  pre_clip_pos         = g_const.pre_camera.proj * pre_pos_camera_space;
+        float pre_depth            = pre_clip_pos.w;
+        vec2  pre_ndc_pos          = pre_clip_pos.xy / pre_clip_pos.w;
+        vec2  pre_pixel_id         = (pre_ndc_pos * 0.5f + 0.5f) * vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+        motion = vec4(round(pre_pixel_id - pixel_id), depth - pre_depth, 1.f);
+    }
+    // imageStore(debug_image, write_pixel, vec4(albedo, 1.f));
+
+    imageStore(vbuffer, write_pixel, visibility_info);
+    imageStore(depth_buffer, write_pixel, vec4(depth));
+    imageStore(position_buffer, write_pixel, vec4(position, 1.f));
+    imageStore(normal_buffer, write_pixel, uvec4(ndirToOctUnorm32(normal)));
+    imageStore(emissive_buffer, write_pixel, vec4(emissive, 1.f));
+    imageStore(motion_buffer, write_pixel, motion);
+}

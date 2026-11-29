@@ -1,0 +1,110 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : enable
+
+const uint BlockSizeX = 16;
+const uint BlockSizeY = 16;
+
+layout(push_constant) uniform PostProcessPushConstant {
+    ivec2 resolution;
+    uint  frame_cnt;
+    uint  accumulate;
+};
+
+layout(set = 0, binding = 0) uniform sampler2D in_indirect_diffuse;
+layout(set = 0, binding = 1) uniform sampler2D in_ao;
+layout(set = 0, binding = 2, rgba32f) uniform image2D indirect_diffuse_accumulated;
+layout(set = 0, binding = 3, r32f) uniform image2D ao_accumulated;
+
+layout(set = 1, binding = 0) uniform sampler2D base_color_metallic_attach;
+layout(set = 1, binding = 1) uniform sampler2D normal_depth_attach;
+layout(set = 1, binding = 2) uniform sampler2D emissive_roughness_attach;
+layout(set = 1, binding = 3) uniform sampler2D motion_attach;
+
+layout(local_size_x = BlockSizeX, local_size_y = BlockSizeY) in;
+void main() {
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    if (gid.x >= resolution.x || gid.y >= resolution.y) return;
+    vec2  uv  = (gid + 0.5f) / vec2(resolution);
+    // uv = vec2(uv.x, 1.f - uv.y);
+
+    vec3  indirect_diff = texture(in_indirect_diffuse, uv).rgb;
+    float ao            = texture(in_ao, uv).x;
+
+    vec3  prev_diff = vec3(0.f);
+    float prev_ao   = 0.f;
+
+    if (accumulate != 0) {
+        if (frame_cnt < 2) {
+            prev_diff = indirect_diff * ao;
+            prev_ao   = ao;
+        } else {
+            prev_diff = imageLoad(indirect_diffuse_accumulated, gid).rgb;
+            prev_ao   = imageLoad(ao_accumulated, gid).x;
+        }
+        indirect_diff = clamp(mix(prev_diff, indirect_diff * ao, 1.f / float(frame_cnt + 1)), 0.f, 1.f);
+        ao            = clamp(mix(prev_ao, ao, 1.f / float(frame_cnt + 1)), 0.f, 1.f);
+    }
+
+    imageStore(indirect_diffuse_accumulated, gid, vec4(indirect_diff, 1.f));
+    imageStore(ao_accumulated, gid, vec4(ao));
+}
+
+// void main() {
+//     ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+//     if (gid.x >= resolution.x || gid.y >= resolution.y) return;
+
+//     vec2 uv = (vec2(gid) + 0.5) / vec2(resolution);
+
+//     // 1. 读取当前帧的“新”数据（带有噪点）
+//     vec3  indirect_diff = texture(in_indirect_diffuse, uv).rgb;
+//     float ao            = texture(in_ao, uv).x;
+//     vec3 pre_multiplied_diff = indirect_diff * ao;
+    
+//     vec3  prev_diff = pre_multiplied_diff; // 默认值
+//     float prev_ao   = ao;                  // 默认值
+
+//     if (accumulate != 0) {
+//         // 2. 重投影：从 motion_attach 读取运动矢量，计算上一帧的UV
+//         vec2 motion = texture(motion_attach, uv).xy;
+//         vec2 prev_uv = uv - motion;
+
+//         bool history_valid = true;
+
+//         // 3. 历史拒绝 (History Rejection)
+//         if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
+//             history_valid = false;
+//         }
+
+//         if (history_valid) {
+//             // 从打包的纹理中读取当前帧和历史帧的深度
+//             float current_depth = texture(normal_depth_attach, uv).w;
+//             float prev_depth    = texture(prev_normal_depth_attach, prev_uv).w;
+            
+//             // 比较线性化后的深度值
+//             float current_linear_depth = linearize_depth(current_depth);
+//             float prev_linear_depth = linearize_depth(prev_depth);
+            
+//             // 如果深度差异过大（例如超过1米），则历史数据无效
+//             if (abs(current_linear_depth - prev_linear_depth) > 1.0) { 
+//                 history_valid = false;
+//             }
+//         }
+
+//         // 4. 根据历史有效性进行混合
+//         if (history_valid) {
+//             // 历史有效：从上一帧的累积结果中加载颜色
+//             prev_diff = texture(prev_indirect_diffuse_accumulated, prev_uv).rgb;
+//             prev_ao   = texture(prev_ao_accumulated, prev_uv).x;
+
+//             // 使用固定的混合因子，在动态场景中响应更快
+//             const float blend_factor = 0.1; 
+//             pre_multiplied_diff = mix(prev_diff, pre_multiplied_diff, blend_factor);
+//             ao                  = mix(prev_ao, ao, blend_factor);
+//         }
+//         // 如果历史无效，则不进行 mix 操作，直接使用本帧的噪点数据
+//     }
+
+//     // 5. 将新计算出的结果写回累积纹理，供下一帧使用
+//     imageStore(indirect_diffuse_accumulated, gid, vec4(pre_multiplied_diff, 1.f));
+//     imageStore(ao_accumulated, gid, vec4(ao));
+// }

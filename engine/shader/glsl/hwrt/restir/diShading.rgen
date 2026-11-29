@@ -1,0 +1,81 @@
+#version 460
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+
+layout(set = 1, binding = 0, scalar) buffer ReservoirBuffer { DIReservoir reservoir_buffer[]; };
+layout(set = 1, binding = 1, scalar) readonly buffer LightInfoBuffer { LightInfo light_info_list[]; };
+layout(set = 1, binding = 2, rgba32f) uniform image2D diffuse_color_buffer;
+layout(set = 1, binding = 3, rgba32f) uniform image2D specular_color_buffer;
+
+// layout(location = 0) rayPayloadEXT HitPayload prd;
+layout(location = 1) rayPayloadEXT uint shadow_ray_miss;
+
+layout(push_constant) uniform PushConstant {
+    uint current_reservoir_offset;
+    uint reservoir_buffer_block_row_pitch;
+};
+
+void main() {
+    uvec2 pixel_id = uvec2(gl_LaunchIDEXT.xy);
+    vec2  uv       = (vec2(pixel_id) + GetSubpixelJitter(pixel_id)) /
+              vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+    uint        reservoir_index = PixelIdToReservoirIndex(pixel_id, current_reservoir_offset, reservoir_buffer_block_row_pitch);
+    DIReservoir reservoir       = reservoir_buffer[reservoir_index];
+
+    vec3 diffuse  = vec3(0.f);
+    vec3 specular = vec3(0.f);
+    vec3 radiance = vec3(0.f);
+
+    uint seed = tea(pixel_id.y * g_const.screen_size_x + pixel_id.x, g_const.frame_cnt + 13);
+
+    Surface surface;
+    if (IsDIReservoirValid(reservoir) && GetVBufferSurface(uv, g_const.camera_pos, surface)) {
+        // if (IsDIReservoirValid(reservoir) && GetGBufferSurface(uv, surface)) {
+        LightInfo   light_info   = light_info_list[LoadDIReservoirLightInfoIndex(reservoir)];
+        vec2        light_uv     = LoadDIReservoirLightSampleUV(reservoir);
+        LightSample light_sample = CalculateLightSample(light_info, light_uv, surface.world_pos);
+
+        vec3  L          = light_sample.world_pos - surface.world_pos;
+        float light_dist = length(L);
+        L /= light_dist;
+
+        shadow_ray_miss = 0;
+        traceRayEXT(tlas,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsCullNoOpaqueEXT,
+                    0xFF,
+                    0, 0, 0,
+                    surface.world_pos, 0.001f, L,
+                    light_dist - 0.002f, 1);
+
+        if (shadow_ray_miss == 0) {
+            reservoir.light_data = INVALID_LIGHT_INFO_INDEX;
+            reservoir.weight_sum = 0;
+            reservoir.age        = 0;
+
+            reservoir_buffer[reservoir_index] = reservoir;
+        }
+
+        light_sample.radiance *= LoadDIReservoirInvPdf(reservoir) * (1.f / light_sample.solid_angle_pdf);
+
+        if (any(greaterThan(light_sample.radiance, vec3(0.f)))) {
+            vec3 tangent, bitangent;
+            BuildONB(surface.normal, tangent, bitangent);
+
+            vec3 wi = ToLocal(normalize(light_sample.world_pos - surface.world_pos), surface.normal, tangent, bitangent);
+            vec3 wo = ToLocal(normalize(g_const.camera_pos - surface.world_pos), surface.normal, tangent, bitangent);
+            EvalSurfaceBsdf(surface, wi, wo, diffuse, specular);
+
+            diffuse *= light_sample.radiance;
+            specular *= light_sample.radiance;
+            radiance = diffuse + specular;
+        }
+    }
+
+    imageStore(diffuse_color_buffer, ivec2(pixel_id), vec4(diffuse, 1.f));
+    imageStore(specular_color_buffer, ivec2(pixel_id), vec4(specular, 1.f));
+}

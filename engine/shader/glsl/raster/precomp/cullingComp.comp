@@ -1,0 +1,92 @@
+#version 450
+
+layout (local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+// 结构体定义与之前相同
+struct DrawIndexedIndirectCommand {
+    uint indexCount;
+    uint instanceCount;
+    uint firstIndex;
+    int  vertexOffset;
+    uint firstInstance;
+};
+
+struct MeshCommand {
+    uint mesh_index_count;
+    uint instance_count;
+    uint first_instance_index;
+};
+
+struct InstanceData {
+    mat4 model_matrix;
+    uint flags; // bit 0 = is_opaque
+};
+
+// 绑定与之前相同
+layout(binding = 0, set = 0, std140) uniform CameraUBO {
+    mat4 view_projection;
+} camera;
+
+layout(binding = 1, set = 0, std430) readonly buffer MeshCommandBuffer {
+    MeshCommand mesh_commands[];
+};
+
+layout(binding = 2, set = 0, std430) readonly buffer InstanceBuffer {
+    InstanceData instances[];
+};
+
+// 【修改】: 现在有两个输出缓冲区
+// 输出: 不透明物体的间接绘制指令
+layout(binding = 3, set = 0, std430) buffer OpaqueIndirectDrawCommandBuffer {
+    DrawIndexedIndirectCommand opaque_commands[];
+};
+
+// 输出: 透明物体的间接绘制指令
+layout(binding = 4, set = 0, std430) buffer TransparentIndirectDrawCommandBuffer {
+    DrawIndexedIndirectCommand transparent_commands[];
+};
+
+
+void main() {
+    uint command_index = gl_GlobalInvocationID.x;
+
+    if (command_index >= mesh_commands.length()) {
+        return;
+    }
+
+    MeshCommand mesh_cmd = mesh_commands[command_index];
+
+    // 【修改】: 初始化两个指令
+    opaque_commands[command_index].indexCount    = mesh_cmd.mesh_index_count;
+    opaque_commands[command_index].instanceCount = 0; // 初始化为0
+    opaque_commands[command_index].firstIndex    = 0;
+    opaque_commands[command_index].vertexOffset  = 0;
+    opaque_commands[command_index].firstInstance = 0;
+
+    transparent_commands[command_index].indexCount    = mesh_cmd.mesh_index_count;
+    transparent_commands[command_index].instanceCount = 0; // 初始化为0
+    transparent_commands[command_index].firstIndex    = 0;
+    transparent_commands[command_index].vertexOffset  = 0;
+    transparent_commands[command_index].firstInstance = 0;
+
+    // 遍历此网格对应的所有实例
+    for (uint i = 0; i < mesh_cmd.instance_count; ++i) {
+        uint instance_index = mesh_cmd.first_instance_index + i;
+        InstanceData instance = instances[instance_index];
+        
+        // 执行通用剔除逻辑 (例如视锥剔除)
+        bool is_visible = true; // TODO: 实现视锥剔除
+        if (!is_visible) {
+            continue;
+        }
+
+        // 【修改】: 根据不透明标志位，决定增加哪个指令的实例计数
+        bool is_opaque = (instance.flags & 1u) != 0u;
+
+        if (is_opaque) {
+            atomicAdd(opaque_commands[command_index].instanceCount, 1);
+        } else {
+            atomicAdd(transparent_commands[command_index].instanceCount, 1);
+        }
+    }
+}

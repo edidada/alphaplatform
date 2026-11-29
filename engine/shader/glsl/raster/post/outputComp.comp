@@ -1,0 +1,152 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common.glsl"
+#include "function.glsl"
+
+// layout(push_constant) uniform PostProcessPushConstant {
+//     PostProcessConstant post;
+// };
+
+layout(set = 0, binding = 0) uniform sampler2D in_diffuse;
+layout(set = 0, binding = 1) uniform sampler2D in_specular;
+layout(set = 0, binding = 2) uniform sampler2D in_indirect_diffuse;
+layout(set = 0, binding = 3, rgba32f) uniform image2D out_result;
+
+// layout(set = 1, binding = 0) uniform sampler2D base_color_metallic_attach;
+// layout(set = 1, binding = 1) uniform sampler2D normal_depth_attach;
+// layout(set = 1, binding = 2) uniform sampler2D emissive_roughness_attach;
+// layout(set = 1, binding = 3) uniform sampler2D motion_attach;
+
+layout(local_size_x = BlockSizeX, local_size_y = BlockSizeY) in;
+void main() {
+    ivec2 gid  = ivec2(gl_GlobalInvocationID.xy);
+    vec2  uv   = (gid + 0.5f) / vec2(post.resolution);
+    uv =  vec2(uv.x, 1.f - uv.y);
+    vec2  g_uv = uv;
+
+    vec3 diff          = texture(in_diffuse, uv).rgb;
+    vec3 indirect_diff = texture(in_indirect_diffuse, uv).rgb;
+    vec3 spec          = texture(in_specular, uv).rgb;
+
+    vec3 color = vec3(0.f);
+
+    switch (post.debug_mode) {
+        case DEBUG_MODE_NONE:
+            if (post.tone_mapping != 0) {
+                diff          = ACESToneMapping(diff, 1.f);
+                indirect_diff = ACESToneMapping(indirect_diff, 1.f);
+                spec          = ACESToneMapping(spec, 1.f);
+            }
+            if (post.gamma_correction != 0) {
+                diff          = GammaCorrection(diff);
+                indirect_diff = GammaCorrection(indirect_diff);
+                spec          = GammaCorrection(spec);
+            }
+            if (post.show_di != 0) color += diff + spec;
+            if (post.show_gi != 0) color += indirect_diff;
+            break;
+        case DEBUG_MODE_DEPTH:
+            float depth = texture(normal_depth_attach, g_uv).w;
+
+            // Convert non-linear depth (gl_FragCoord.z) back to linear view-space distance.
+            float z_ndc = depth * 2.0 - 1.0;
+            float linear = (2.0 * post.near_plane * post.far_plane) /
+                           (post.far_plane + post.near_plane - z_ndc * (post.far_plane - post.near_plane));
+
+            float min_d = max(post.depth_vis_min, 1e-6);
+            float max_d = max(post.depth_vis_max, min_d + 1e-6);
+            float t;
+            if (post.depth_vis_log_scale != 0u) {
+                t = (log(max(linear, min_d)) - log(min_d)) / (log(max_d) - log(min_d));
+            } else {
+                t = (linear - min_d) / (max_d - min_d);
+            }
+            t = clamp(t, 0.0, 1.0);
+            t = pow(t, max(post.depth_vis_gamma, 1e-3));
+
+            // Multi-stop "near blue -> far red" colormap for better separation.
+            vec3 col;
+            if (t < 0.25) {
+                col = mix(vec3(0.0, 0.0, 1.0), vec3(0.0, 1.0, 1.0), t / 0.25);          // blue -> cyan
+            } else if (t < 0.5) {
+                col = mix(vec3(0.0, 1.0, 1.0), vec3(0.0, 1.0, 0.0), (t - 0.25) / 0.25); // cyan -> green
+            } else if (t < 0.75) {
+                col = mix(vec3(0.0, 1.0, 0.0), vec3(1.0, 1.0, 0.0), (t - 0.5) / 0.25);  // green -> yellow
+            } else {
+                col = mix(vec3(1.0, 1.0, 0.0), vec3(1.0, 0.0, 0.0), (t - 0.75) / 0.25); // yellow -> red
+            }
+            color = col;
+            break;
+        case DEBUG_MODE_BASECOLOR:
+            color = texture(base_color_metallic_attach, g_uv).rgb;
+            break;
+        case DEBUG_MODE_NORMAL:
+            color = texture(normal_depth_attach, g_uv).xyz;
+            break;
+        case DEBUG_MODE_METALLIC:
+            color = vec3(texture(base_color_metallic_attach, g_uv).w);
+            break;
+        case DEBUG_MODE_ROUGHNESS:
+            color = vec3(texture(emissive_roughness_attach, g_uv).w);
+            break;
+        case DEBUG_MODE_EMMISIVE:
+            color = texture(emissive_roughness_attach, g_uv).rgb;
+            break;
+        case DEBUG_MODE_RESULT_DIFFUSE:
+            if (post.tone_mapping != 0) {
+                diff          = ACESToneMapping(diff, 1.f);
+                indirect_diff = ACESToneMapping(indirect_diff, 1.f);
+            }
+            if (post.gamma_correction != 0) {
+                diff          = GammaCorrection(diff);
+                indirect_diff = GammaCorrection(indirect_diff);
+            }
+            if (post.show_di != 0) color += diff;
+            if (post.show_gi != 0) color += indirect_diff;
+            break;
+        case DEBUG_MODE_RESULT_SPECULAR:
+            if (post.tone_mapping != 0) spec = ACESToneMapping(spec, 1.f);
+            if (post.gamma_correction != 0) spec = GammaCorrection(spec);
+            if (post.show_di != 0) color += spec;
+            if (post.show_gi != 0) color += indirect_diff;
+            break;
+        case DEBUG_MODE_RGB:
+            if (post.tone_mapping != 0) {
+                diff          = ACESToneMapping(diff, 1.f);
+                indirect_diff = ACESToneMapping(indirect_diff, 1.f);
+                spec          = ACESToneMapping(spec, 1.f);
+            }
+            if (post.gamma_correction != 0) {
+                diff          = GammaCorrection(diff);
+                indirect_diff = GammaCorrection(indirect_diff);
+                spec          = GammaCorrection(spec);
+            }
+            color = diff + spec + indirect_diff;
+            break;
+        case DEBUG_MODE_SEGMENTATION:
+            // Instance segmentation: use per-instance id from motion buffer to generate a stable color.
+            // motion_attach.z stores in_instance_index (see gbufferFrag.frag).
+            uint id = uint(texture(motion_attach, g_uv).z + 0.5);
+            if (id == 0u) {
+                color = vec3(0.0);
+            } else {
+                uint x = id;
+                x ^= (x >> 16);
+                x *= 0x7feb352du;
+                x ^= (x >> 15);
+                x *= 0x846ca68bu;
+                x ^= (x >> 16);
+                float h = float(x & 0x00ffffffu) / float(0x01000000u);
+                float s = 0.85;
+                float v = 0.95;
+                vec3  c = vec3(h, s, v);
+                vec4  K = vec4(1.0, 2.0 / 3.0, 1.0 / 3.0, 3.0);
+                vec3  p = abs(fract(c.xxx + K.xyz) * 6.0 - K.www);
+                color   = c.z * mix(K.xxx, clamp(p - K.xxx, 0.0, 1.0), c.y);
+            }
+            break;
+    }
+
+    imageStore(out_result, gid, vec4(color, 1.f));
+}

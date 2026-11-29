@@ -1,0 +1,172 @@
+#version 460
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_EXT_ray_tracing : require
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+
+layout(set = 1, binding = 0, scalar) buffer ReservoirBuffer { DIReservoir reservoir_buffer[]; };
+layout(set = 1, binding = 1, scalar) readonly buffer LightInfoBuffer { LightInfo light_info_list[]; };
+// layout(set = 1, binding = 2) buffer PresampledLightBuffer { uint presampled_light_info_index[]; };
+
+// layout(location = 0) rayPayloadEXT HitPayload prd;
+layout(location = 1) rayPayloadEXT uint shadow_ray_miss;
+
+layout(push_constant) uniform PushConstant {
+    uint reservoir_buffer_offset;
+    uint reservoir_buffer_block_row_pitch;
+};
+
+void main() {
+    uvec2 pixel_id = uvec2(gl_LaunchIDEXT.xy);
+    vec2  uv       = (vec2(pixel_id) + GetSubpixelJitter(pixel_id)) /
+              vec2(g_const.screen_size_x, g_const.screen_size_y);
+
+    uint        reservoir_index = PixelIdToReservoirIndex(pixel_id, reservoir_buffer_offset, reservoir_buffer_block_row_pitch);
+    DIReservoir reservoir       = GetEmptyDIReservoir();
+
+    vec3 debug_color = vec3(0.f);
+
+    Surface surface;
+    // if (!GetGBufferSurface(uv, surface)) {
+    if (!GetVBufferSurface(uv, g_const.camera_pos, surface)) {
+        reservoir_buffer[reservoir_index] = reservoir;
+        return;
+    }
+
+    uint seed = tea(pixel_id.y * g_const.screen_size_x + pixel_id.x, g_const.frame_cnt + 13);
+
+    uvec2 tile_id   = pixel_id / 16;
+    uint  tile_seed = tea(tile_id.y * (g_const.screen_size_x / 16) + tile_id.x, g_const.frame_cnt + 13 * 2);
+
+    const uint  light_sample_cnt = 8;
+    const uint  bsdf_sample_cnt  = 0;
+    const uint  init_sample_cnt  = light_sample_cnt + bsdf_sample_cnt;
+    const float light_mis_weight = light_sample_cnt * 1.f / init_sample_cnt;
+    const float bsdf_mis_weight  = bsdf_sample_cnt * 1.f / init_sample_cnt;
+
+    LightSample selected_light_sample = GetEmptyLightSample();
+
+    DIReservoir light_ris_reservoir = GetEmptyDIReservoir();
+    {
+        LightSample light_ris_selected_light_sample = GetEmptyLightSample();
+
+        uint light_set_index     = UniformSampleArray(rnd(tile_seed), s_presampled_light_sets_num);
+        uint light_sample_offset = light_set_index * s_presampled_light_samples_num_per_set;
+        for (uint i = 0; i < 8; i++) {
+            // uint inner_index  = UniformSampleArray(rnd(seed), s_presampled_light_samples_num_per_set);
+            // uint sample_index = light_sample_offset + inner_index;
+            // uint light_index  = presampled_light_info_index[sample_index];
+            uint        light_index  = UniformSampleArray(rnd(seed), g_const.light_primitive_cnt);
+            LightInfo   light_info   = light_info_list[light_index];
+            vec2        light_uv     = SampleLightUV(light_info, vec2(rnd(seed), rnd(seed)));
+            LightSample light_sample = CalculateLightSample(light_info, light_uv, surface.world_pos);
+
+            vec3  L          = light_sample.world_pos - surface.world_pos;
+            float light_dist = length(L);
+            L /= light_dist;
+
+            // float bsdf_pdf           = GetSurfaceBsdfPdf(surface, L);
+            // float light_selected_pdf = 1.f / g_const.light_primitive_cnt;
+            // float source_pdf         = light_mis_weight * light_selected_pdf * light_sample.solid_angle_pdf + bsdf_mis_weight * bsdf_pdf;
+            // source_pdf /= light_sample.solid_angle_pdf;
+
+            float light_selected_pdf = 1.f / g_const.light_primitive_cnt;
+            float source_pdf         = light_selected_pdf * light_sample.solid_angle_pdf;
+
+            float target_pdf = GetTargetPdf(surface, light_sample, g_const.camera_pos);
+
+            if (source_pdf > 0 && light_sample.solid_angle_pdf > 0.f) {
+                bool selected = StreamSample(light_ris_reservoir, light_index, light_uv, rnd(seed), target_pdf, light_sample.solid_angle_pdf / source_pdf);
+                if (selected)
+                    light_ris_selected_light_sample = light_sample;
+            }
+        }
+
+        FinalizeResampling(light_ris_reservoir, init_sample_cnt);
+        light_ris_reservoir.M = 1;
+
+        if (DIReservoirCombine(reservoir, light_ris_reservoir, 0.5, light_ris_reservoir.target_pdf)) {
+            selected_light_sample = light_ris_selected_light_sample;
+        }
+    }
+
+    // DIReservoir bsdf_ris_reservoir = GetEmptyDIReservoir();
+    // {
+    //     LightSample bsdf_ris_selected_light_sample = GetEmptyLightSample();
+
+    //     vec3 wi = normalize(g_const.camera_pos - surface.world_pos);
+    //     vec3 wo = SampleSurfaceBsdf(surface, wi, seed);
+
+    //     prd.hit_surface = GetEmptySurface();
+    //     prd.bary        = vec2(0.f);
+    //     prd.miss        = false;
+
+    //     traceRayEXT(tlas, gl_RayFlagsOpaqueEXT, 0xFF,
+    //                 0, 0, 0,
+    //                 surface.world_pos, 0.0001f, wo,
+    //                 1e16, 0);
+
+    //     if (!prd.miss) {
+    //         if (prd.hit_surface.light_info_index != -1) {
+    //             uint        light_index  = prd.hit_surface.light_info_index;
+    //             LightInfo   light_info   = light_info_list[light_index];
+    //             vec2        light_uv     = prd.bary;
+    //             LightSample light_sample = CalculateLightSample(light_info, light_uv, surface.world_pos);
+
+    //             vec3  L          = light_sample.world_pos - surface.world_pos;
+    //             float light_dist = length(L);
+    //             L /= light_dist;
+
+    //             float bsdf_pdf           = GetSurfaceBsdfPdf(surface, L);
+    //             float light_selected_pdf = 1.f / g_const.light_primitive_cnt;
+    //             float source_pdf         = light_mis_weight * light_selected_pdf * light_sample.solid_angle_pdf + bsdf_mis_weight * bsdf_pdf;
+
+    //             // source_pdf /= light_sample.solid_angle_pdf;
+
+    //             float target_pdf = GetTargetPdf(surface, light_sample, g_const.camera_pos);
+
+    //             if (source_pdf > 0) {
+    //                 bool selected = StreamSample(bsdf_ris_reservoir, light_index, light_uv, rnd(seed), target_pdf, light_sample.solid_angle_pdf / source_pdf);
+    //                 if (selected)
+    //                     bsdf_ris_selected_light_sample = light_sample;
+    //             }
+    //         }
+    //     }
+    //     // else
+
+    //     FinalizeResampling(bsdf_ris_reservoir, init_sample_cnt);
+    //     bsdf_ris_reservoir.M = 1;
+
+    //     if (DIReservoirCombine(reservoir, bsdf_ris_reservoir, rnd(seed), bsdf_ris_reservoir.target_pdf)) {
+    //         selected_light_sample = bsdf_ris_selected_light_sample;
+    //     }
+    // }
+
+    FinalizeResampling(reservoir, 1);
+    reservoir.M = 1;
+
+    if (IsDIReservoirValid(reservoir)) {
+        vec3  L          = selected_light_sample.world_pos - surface.world_pos;
+        float light_dist = length(L);
+        L /= light_dist;
+
+        shadow_ray_miss = 0;
+        traceRayEXT(tlas,
+                    gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT | gl_RayFlagsSkipClosestHitShaderEXT | gl_RayFlagsCullNoOpaqueEXT,
+                    0xFF,
+                    0, 0, 0,
+                    surface.world_pos, 0.001f, L,
+                    light_dist - 0.001f, 1);
+
+        if (shadow_ray_miss == 0) {
+            reservoir.light_data = INVALID_LIGHT_INFO_INDEX;
+            reservoir.weight_sum = 0;
+            reservoir.age        = 0;
+            reservoir.visibility = 0;
+        }
+    }
+
+    reservoir_buffer[reservoir_index] = reservoir;
+}

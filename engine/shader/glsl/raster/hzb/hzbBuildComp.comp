@@ -1,0 +1,44 @@
+#version 460 core
+#extension GL_GOOGLE_include_directive : enable
+
+#include "common.glsl"
+
+void GenerateMip0(ivec2 gid) {
+    ivec2 size = hzb.src_mip_size;
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+    vec2  uv    = (gid + 0.5f) / vec2(size);
+    float depth = texture(in_hzb, uv).x;
+    // reverse y coord
+    // gid.y = size.y - gid.y - 1;
+    imageStore(out_hzb, gid, vec4(depth));
+}
+
+void GenerateMipN(int level, ivec2 gid) {
+    int prev_level = level - 1;
+
+    ivec2 size = hzb.src_mip_size;
+    if (gid.x >= size.x || gid.y >= size.y) {
+        return;
+    }
+
+    ivec2 coord = gid << 1;
+    vec4  depth = vec4(texelFetch(in_hzb, coord, prev_level).x,
+                       texelFetch(in_hzb, coord + ivec2(1, 0), prev_level).x,
+                       texelFetch(in_hzb, coord + ivec2(0, 1), prev_level).x,
+                       texelFetch(in_hzb, coord + ivec2(1, 1), prev_level).x);
+
+    depth.xy = min(depth.xy, depth.zw);
+    depth.x  = min(depth.x, depth.y);
+    imageStore(out_hzb, gid, vec4(depth));
+}
+
+layout(local_size_x = BlockSizeX, local_size_y = BlockSizeY) in;
+void main() {
+    if (hzb.dst_mip_level == 0) {
+        GenerateMip0(ivec2(gl_GlobalInvocationID.xy));
+    } else {
+        GenerateMipN(hzb.dst_mip_level, ivec2(gl_GlobalInvocationID.xy));
+    }
+}

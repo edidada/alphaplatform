@@ -1,0 +1,50 @@
+# Blender 4.2.0 MTL File: 'None'
+# www.blender.org
+
+newmtl shader_grained_metal_deepcopy.007
+Ka 1.000000 1.000000 1.000000
+Ks 0.500000 0.500000 0.500000
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+d 1.000000
+illum 2
+map_Kd sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_DIFFUSE.png
+map_Ns sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_ROUGHNESS.png
+map_refl sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_METAL.png
+map_Bump -bm 1.000000 sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_NORMAL.png
+
+newmtl shader_metal_deepcopy.007
+Ka 1.000000 1.000000 1.000000
+Ks 0.752488 0.752488 0.752488
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+d 1.000000
+illum 2
+map_Kd sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_DIFFUSE.png
+map_Ns sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_ROUGHNESS.png
+map_refl sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_METAL.png
+map_Bump -bm 1.000000 sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_NORMAL.png
+
+newmtl shader_rough_plastic.001_deepcopy.007
+Ka 1.000000 1.000000 1.000000
+Ks 0.500000 0.500000 0.500000
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+d 1.000000
+illum 2
+map_Kd sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_DIFFUSE.png
+map_Ns sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_ROUGHNESS.png
+map_refl sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_METAL.png
+map_Bump -bm 1.000000 sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_NORMAL.png
+
+newmtl shader_rough_plastic.002_deepcopy.007
+Ka 1.000000 1.000000 1.000000
+Ks 0.500000 0.500000 0.500000
+Ke 0.000000 0.000000 0.000000
+Ni 1.500000
+d 1.000000
+illum 2
+map_Kd sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_DIFFUSE.png
+map_Ns sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_ROUGHNESS.png
+map_refl sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_METAL.png
+map_Bump -bm 1.000000 sim_exports/mjcf/multifridge/1001/assets/textures/handle_door_0_NORMAL.png

@@ -1,0 +1,106 @@
+#version 460
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_ARB_shader_clock : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+#include "common.glsl"
+#include "function.glsl"
+
+// layout(push_constant) uniform PushConstant {
+//     SSGIConstant ssgi;
+// };
+
+// layout(set = 0, binding = 0) uniform SSGICameraBuffer {
+//     GlobalCamera camera;
+// };
+// layout(set = 0, binding = 1) uniform sampler2D hzb;
+layout(set = 0, binding = 2) uniform sampler2D diffuse_result;
+layout(set = 0, binding = 3, rgba32f) uniform image2D indirect_diffuse_result;
+layout(set = 0, binding = 4, r32f) uniform image2D ao_result;
+
+// layout(set = 1, binding = 0) uniform sampler2D base_color_metallic_attach;
+// layout(set = 1, binding = 1) uniform sampler2D normal_depth_attach;
+// layout(set = 1, binding = 2) uniform sampler2D emissive_roughness_attach;
+// layout(set = 1, binding = 3) uniform sampler2D motion_attach;
+
+const float Ambient = 1e-2;
+
+layout(local_size_x = BlockSizeX, local_size_y = BlockSizeY) in;
+void main() {
+    vec2 resolution = ssgi.screen_size;
+    if (gl_GlobalInvocationID.x >= resolution.x || gl_GlobalInvocationID.y >= resolution.y) return;
+
+    vec2 pixel_center = gl_GlobalInvocationID.xy + vec2(0.5f, 0.5f);
+    vec2 uv_cursor    = (pixel_center / resolution);
+    vec2 prev_cursor  = uv_cursor;
+    // FIXME: GBUFFER/RESULT Y-FLIP HERE
+    vec2 gbuffer_uv   = vec2(uv_cursor.x, uv_cursor.y);
+
+    // imageStore(debug_ray_dir_result, ivec2(gl_GlobalInvocationID.xy), vec4(uv_cursor, 0.f, 1.f));
+
+    vec3 base_color = texture(base_color_metallic_attach, gbuffer_uv).xyz;
+    vec3 emissive   = texture(emissive_roughness_attach, gbuffer_uv).xyz;
+
+    vec4 normal_depth = texture(normal_depth_attach, gbuffer_uv);
+
+    // SSRT
+    vec3 ambient_color       = Ambient * base_color;
+    vec3 ray_march_hit_color = ambient_color;
+
+    float depth = normal_depth.w;
+    if (depth <= Epsilon) {
+        ray_march_hit_color -= ambient_color;
+        imageStore(indirect_diffuse_result, ivec2(gl_GlobalInvocationID.xy), vec4(ray_march_hit_color, 1.f));
+        return;
+    }
+    // ray_march_hit_color -= ambient_color;
+    // imageStore(indirect_diffuse_result, ivec2(gl_GlobalInvocationID.xy), vec4(ray_march_hit_color, 1.f));
+    // return;
+
+    vec3  hit_norm = normalize(normal_depth.xyz);
+    vec4  ray_dir  = GetStochasticNormal(hit_norm);
+    float tmax     = 1000.f;
+
+    vec2  hit_pixel           = vec2(0);
+    float hit_t               = 0.f;
+    vec2  debug_ray_dir_pixel = vec2(0.f);
+    // FIXME: GBUFFER/RESULT Y-FLIP HERE
+    vec4 pos    = vec4(WorldPosFromDepth(depth, gbuffer_uv, camera.inv_vp), 1.f);
+    bool is_hit = SSGITrace(SSGIRay(pos.xyz, ray_dir.xyz, 1000.f), hit_pixel, hit_t, debug_ray_dir_pixel);
+
+    if (!is_hit) {
+        ray_march_hit_color -= ambient_color;
+        imageStore(indirect_diffuse_result, ivec2(gl_GlobalInvocationID.xy), vec4(ray_march_hit_color, 1.f));
+        return;
+    }
+    vec2 hit_uv = hit_pixel / resolution;
+    ray_march_hit_color += texture(diffuse_result, hit_uv).rgb * M_1_PIf * base_color * 3.f;
+
+    // AO
+    const int AO_SAMPLE_COUNT  = 16;
+    const int AO_SAMPLE_RADIUS = 1;
+    float     ao               = 0.f;
+    for (int i = 0; i < AO_SAMPLE_COUNT; ++i) {
+        vec4 ao_ray_dir  = GetStochasticNormal(hit_norm);
+        vec3 ao_view_p0  = (camera.view * pos).xyz;
+        vec3 ao_view_dir = normalize(camera.view * ao_ray_dir).xyz;
+        vec3 ao_view_p1  = ao_view_p0 + ao_view_dir * AO_SAMPLE_RADIUS;
+        vec4 ao_clip_p1  = camera.proj * vec4(ao_view_p1, 1.f);
+        vec3 ao_pixel_p1 = Ndc2Pixel(ao_clip_p1.xyz / ao_clip_p1.w, resolution);
+        if (any(greaterThanEqual(ao_pixel_p1.xy, resolution)) || any(lessThan(ao_pixel_p1.xy, ivec2(0.f)))) {
+            continue;
+        }
+
+        vec2 ao_uv_p1        = ao_pixel_p1.xy / resolution;
+        // FIXME: GBUFFER/RESULT Y-FLIP HERE
+        // ao_uv_p1.y           = 1 - ao_uv_p1.y;
+        float ao_uv_p1_depth = texture(normal_depth_attach, ao_uv_p1).w;
+        if (ao_pixel_p1.z - Epsilon > ao_uv_p1_depth) {
+            ao += 1.f;
+        }
+    }
+    ao = 1.f - ao / float(AO_SAMPLE_COUNT);
+
+    imageStore(indirect_diffuse_result, ivec2(gl_GlobalInvocationID.xy), vec4(ray_march_hit_color, 1.f));
+    imageStore(ao_result, ivec2(gl_GlobalInvocationID.xy), vec4(ao));
+}

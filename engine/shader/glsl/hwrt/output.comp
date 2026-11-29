@@ -1,0 +1,89 @@
+#version 450
+
+#extension GL_KHR_vulkan_glsl : enable
+#extension GL_GOOGLE_include_directive : enable
+#extension GL_EXT_scalar_block_layout : enable
+
+const int blockSizeX = 16;
+const int blockSizeY = 16;
+layout(local_size_x = blockSizeX, local_size_y = blockSizeY) in;
+
+#include "include/common.glsl"
+
+#define GBUFFER_ACCESS_FLAGS GBUFFER_ACCESS_FLAG_READ
+#define INSTANCE_ACCESS_ENABLE
+#include "include/global.glsl"
+#include "include/packing.glsl"
+
+layout(set = 1, binding = 0, rgba32f) uniform image2D final_output_buffer;
+layout(set = 1, binding = 1) uniform sampler2D diffuse_noise_result;
+layout(set = 1, binding = 2) uniform sampler2D specular_noise_result;
+layout(set = 1, binding = 3) uniform sampler2D diffuse_denoised_result;
+layout(set = 1, binding = 4) uniform sampler2D specular_denoised_result;
+
+void main() {
+    if (gl_GlobalInvocationID.x >= g_const.screen_size_x || gl_GlobalInvocationID.y >= g_const.screen_size_y) return;
+
+    vec2 pixel_center = vec2(gl_GlobalInvocationID.xy) + vec2(0.5f, 0.5f);
+    vec2 uv           = pixel_center / vec2(g_const.screen_size_x, g_const.screen_size_y);
+    uv.y              = 1.f - uv.y;
+    ivec2 flip_pixel  = ivec2(uv * vec2(g_const.screen_size_x, g_const.screen_size_y));
+    vec3  color       = vec3(0);
+
+    Surface surface;
+    switch (g_const.debug_mode) {
+        case DEBUG_MODE_NONE: {
+            vec3 diffuse  = vec3(0);
+            vec3 specular = vec3(0);
+            if (CHECK_FLAG_BIT(g_const.output_flag, FLAG_BIT_OFFSET_DENOISE)) {
+                diffuse  = texture(diffuse_denoised_result, uv).xyz;
+                specular = texture(specular_denoised_result, uv).xyz;
+            } else {
+                diffuse  = texture(diffuse_noise_result, uv).xyz;
+                specular = texture(specular_noise_result, uv).xyz;
+            }
+            vec3 emission = texture(emissive_buffer, uv).xyz;
+            color         = diffuse + specular + emission;
+        } break;
+        case DEBUG_MODE_ALBEDO: {
+            if (GetVBufferSurface(uv, g_const.camera_pos, surface))
+                color = GetSurfaceAlbedo(surface);
+        } break;
+        case DEBUG_MODE_NORMAL: {
+            if (GetVBufferSurface(uv, g_const.camera_pos, surface))
+                color = surface.normal * 0.5f + 0.5f;
+        } break;
+        case DEBUG_MODE_POSISTION: {
+            if (GetVBufferSurface(uv, g_const.camera_pos, surface))
+                color = surface.world_pos;
+        } break;
+        case DEBUG_MODE_VIEW_DEPTH: {
+            if (GetVBufferSurface(uv, g_const.camera_pos, surface))
+                color = vec3(surface.view_depth / 200.f);
+        } break;
+        // case DEBUG_MODE_WEIGHT_SUM: {
+        // } break;
+        case DEBUG_MODE_DIFFUSE: {
+            if (CHECK_FLAG_BIT(g_const.output_flag, FLAG_BIT_OFFSET_DENOISE)) {
+                color = texture(diffuse_denoised_result, uv).xyz;
+            } else {
+                color = texture(diffuse_noise_result, uv).xyz;
+            }
+        } break;
+        case DEBUG_MODE_SPECULAR: {
+            if (CHECK_FLAG_BIT(g_const.output_flag, FLAG_BIT_OFFSET_DENOISE)) {
+                color = texture(specular_denoised_result, uv).xyz;
+            } else {
+                color = texture(specular_noise_result, uv).xyz;
+            }
+        } break;
+        case DEBUG_MODE_DEBUG_BUFFER: {
+            color = imageLoad(debug_image, flip_pixel).xyz;
+        } break;
+    }
+
+    if (CHECK_FLAG_BIT(g_const.output_flag, FLAG_BIT_OFFSET_GAMMA_CORRECTION)) color = GammaCorrection(color);
+    if (CHECK_FLAG_BIT(g_const.output_flag, FLAG_BIT_OFFSET_ACES_TONE_MAPPING)) color = ACESToneMapping(color, 1.f);
+
+    imageStore(final_output_buffer, ivec2(gl_GlobalInvocationID.xy), vec4(color, 1.f));
+}
