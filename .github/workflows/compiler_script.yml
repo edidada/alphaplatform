@@ -1,0 +1,76 @@
+name: compiler-script
+on:
+  push:
+    branches: [ci/compiler-script]
+  workflow_dispatch:
+jobs:
+  compile:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Deps
+        run: |
+          sudo apt-get update -y >/dev/null 2>&1 || true
+          sudo apt-get install -y -q build-essential cmake ninja-build pkg-config gcc-multilib g++-multilib libc6-dev-i386 libssl-dev autoconf automake libtool bison flex unzip zip protobuf-compiler libelf-dev libglib2.0-dev libpixman-1-dev meson python3-dev qtbase5-dev qtdeclarative5-dev libqt5opengl5-dev qttools5-dev-tools libqt5x11extras5-dev qt5-qmake libqt5svg5-dev >/dev/null 2>&1 || true
+      - name: Compile
+        run: |
+          set -o pipefail
+          KIND=""; DIR="."
+          [ -f pom.xml ] && KIND=maven
+          [ -z "$KIND" ] && { [ -f build.gradle ] || [ -f build.gradle.kts ]; } && KIND=gradle
+          [ -z "$KIND" ] && [ -f Cargo.toml ] && KIND=cargo
+          [ -z "$KIND" ] && [ -f go.mod ] && KIND=go
+          [ -z "$KIND" ] && [ -f CMakeLists.txt ] && KIND=cmake
+          [ -z "$KIND" ] && { [ -f pyproject.toml ] || { [ -f setup.py ] && [ ! -d llvm ]; }; } && KIND=python
+          [ -z "$KIND" ] && [ -f configure ] && KIND=meson
+          [ -z "$KIND" ] && [ -f package.json ] && KIND=node
+          if [ -z "$KIND" ] && { [ -f Makefile ] || [ -f makefile ]; }; then
+            if [ -d arch ] || [ -f Kconfig ]; then KIND=kernel; else KIND=make; fi
+          fi
+          echo "kind=$KIND dir=$DIR"
+          cd "$DIR"
+          case "$KIND" in
+            go)
+              # build frontends first so go:embed has files
+              for f in ui-vue3 ui ui-vue web frontend webui console; do
+                if [ -f "$f/package.json" ]; then
+                  ( cd "$f" && (npm ci 2>&1 || npm install --no-audit --no-fund --legacy-peer-deps 2>&1) | tail -n 20 && npm run build 2>&1 | tail -n 30 ) || true
+                fi
+              done
+              # satisfy go:embed patterns that point at prebuilt frontend assets
+              grep -rl --include='*.go' 'go:embed' . 2>/dev/null | while read gf; do
+                gd=$(dirname "$gf")
+                grep -oE 'go:embed[[:space:]]+[^ ]+' "$gf" | sed -E 's/go:embed[[:space:]]+//; s/^"//; s/"$//' | while read pat; do
+                  case "$pat" in
+                    *'/*') mkdir -p "$gd/${pat%/\*}"; [ -n "$(ls -A "$gd/${pat%/\*}" 2>/dev/null)" ] || touch "$gd/${pat%/\*}/.placeholder" ;;
+                    *'*'*) : ;;
+                    *) mkdir -p "$gd/$(dirname "$pat")"; [ -f "$gd/$pat" ] || printf '' > "$gd/$pat" ;;
+                  esac
+                done
+              done
+              find . -type d -name dist -not -path "*/node_modules/*" | while read dd; do mkdir -p "$dd"; [ -n "$(ls -A "$dd" 2>/dev/null)" ] || touch "$dd/.placeholder"; done
+              export GOWORK=off
+              ( if grep -qE "^generate:" Makefile 2>/dev/null; then make generate 2>&1 | tail -n 30; else go generate ./... 2>&1 | tail -n 20; fi ) || true
+              go build -mod=mod ./... 2>&1 | tail -n 90 ;;
+            cargo) rustup default stable >/dev/null 2>&1 || true; cargo build --workspace 2>&1 | tail -n 90 ;;
+            maven) mvn -B -DskipTests -Dmaven.wagon.http.retryHandler.count=3 install 2>&1 | tail -n 90 ;;
+            gradle) chmod +x gradlew 2>/dev/null || true; ./gradlew build -x test 2>&1 | tail -n 90 ;;
+            cmake) cmake -S . -B build -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -n 60; echo "configure-exit=$?" ;;
+            meson) ./configure --target-list=x86_64-softmmu 2>&1 | tail -n 40; echo "configure-exit=$?" ;;
+            node) corepack enable >/dev/null 2>&1 || true; if [ -f pnpm-lock.yaml ]; then (pnpm install --no-frozen-lockfile 2>&1 || pnpm install --no-frozen-lockfile --ignore-scripts 2>&1) | tail -n 40; if [ -s pnpm-workspace.yaml ]; then ( pnpm -r --if-present run build 2>&1 || pnpm run build 2>&1 ) | tail -n 90; else pnpm run build 2>&1 | tail -n 90; fi; elif [ -f yarn.lock ]; then yarn install --network-timeout 600000 2>&1 | tail -n 40; ( yarn workspaces foreach -A run build 2>&1 || yarn workspaces run build 2>&1 || yarn run build 2>&1 ) | tail -n 90; else (npm ci 2>&1 || npm install --no-audit --no-fund --legacy-peer-deps 2>&1 || npm install --no-audit --no-fund --legacy-peer-deps --ignore-scripts 2>&1) | tail -n 40; npm run build --if-present 2>&1 | tail -n 90; fi ;;
+            python) python -m pip install --upgrade pip build wheel >/dev/null; (python -m build 2>&1 || python -m compileall -q . 2>&1) | tail -n 90 ;;
+            kernel) make defconfig 2>&1 | tail -n 20 || true; make -j2 prepare modules_prepare 2>&1 | tail -n 40 ;;
+            make) make -j2 2>&1 | tail -n 90 ;;
+            *) echo "no build system detected"; ls -la ;;
+          esac
+
+
+
+
+
+
+
+
